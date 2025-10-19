@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""
+Push-to-talk whisper transcription script.
+Press and hold a hotkey to record audio, release to transcribe and send to tmux.
+
+Requirements:
+    pip install pynput
+
+Usage: ./whisper_hotkey.py [--key <key>] [--model <model_path>]
+Example: ./whisper_hotkey.py --key f8
+"""
+
+import subprocess
+import sys
+import tempfile
+import os
+import re
+from pathlib import Path
+from pynput import keyboard
+import argparse
+
+
+class WhisperHotkey:
+
+    def __init__(self, model_path, hotkey='<f8>'):
+        self.model_path = model_path
+        self.hotkey = hotkey
+        self.recording = False
+        self.recording_process = None
+        self.temp_audio_file = None
+
+    def strip_ansi_codes(self, text):
+        """Remove ANSI escape sequences from text."""
+        ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+        return ansi_escape.sub('', text)
+
+    def start_recording(self):
+        """Start recording audio using sox."""
+        if self.recording:
+            return
+
+        self.temp_audio_file = tempfile.NamedTemporaryFile(suffix='.wav',
+                                                           delete=False)
+        self.temp_audio_file.close()
+
+        print(f"🎤 Recording started... (release {self.hotkey} to stop)")
+
+        # Use sox to record audio
+        # Adjust the audio device as needed for your system
+        self.recording_process = subprocess.Popen([
+            'sox', '-d', '-r', '16000', '-c', '1', '-b', '16',
+            self.temp_audio_file.name
+        ],
+                                                  stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL)
+        self.recording = True
+
+    def stop_recording(self):
+        """Stop recording and transcribe."""
+        if not self.recording:
+            return
+
+        print("⏹️  Recording stopped, transcribing...")
+        self.recording = False
+
+        # Stop the recording process
+        if self.recording_process:
+            self.recording_process.terminate()
+            self.recording_process.wait()
+
+        # Transcribe the audio
+        self.transcribe_and_send()
+
+        # Cleanup
+        if self.temp_audio_file and os.path.exists(self.temp_audio_file.name):
+            os.unlink(self.temp_audio_file.name)
+            self.temp_audio_file = None
+
+    def transcribe_and_send(self):
+        """Transcribe audio file and send to tmux."""
+        try:
+            # Run whisper-cli on the recorded audio
+            result = subprocess.run([
+                './build/bin/whisper-cli', '-m', self.model_path, '-f',
+                self.temp_audio_file.name, '--no-prints'
+            ],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=30)
+
+            if result.returncode != 0:
+                print(f"❌ Transcription failed: {result.stderr}")
+                return
+
+            # Parse the output to get the transcription
+            transcription = result.stdout.strip()
+
+            # Clean up the transcription
+            clean_text = self.strip_ansi_codes(transcription).strip()
+
+            # Strip timestamps like [00:00:00.000 --> 00:00:01.260]
+            clean_text = re.sub(
+                r'\[\d{2}:\d{2}:\d{2}\.\d{3} --> \d{2}:\d{2}:\d{2}\.\d{3}\]\s*',
+                '', clean_text)
+
+            if not clean_text:
+                print("⚠️  No transcription detected")
+                return
+
+            print(f"📝 Transcription: {clean_text}")
+
+            # Send to tmux with Enter key press
+            escaped_text = clean_text.replace("'", "'\\''")
+
+            # First send the text
+            tmux_cmd = [
+                'tmux', 'send-keys', '-t', 'hook:0.0', f'{escaped_text}'
+            ]
+            subprocess.run(tmux_cmd, check=True, capture_output=True)
+
+            # Then send Enter
+            tmux_enter = ['tmux', 'send-keys', '-t', 'hook:0.0', 'Enter']
+            subprocess.run(tmux_enter, check=True, capture_output=True)
+
+            print(f"✅ Sent to tmux: {clean_text}")
+
+        except subprocess.TimeoutExpired:
+            print("❌ Transcription timed out")
+        except subprocess.CalledProcessError as e:
+            print(f"❌ Error sending to tmux: {e}")
+        except Exception as e:
+            print(f"❌ Error: {e}")
+
+    def on_press(self, key):
+        """Handle key press events."""
+        try:
+            key_str = str(key)
+            # Debug: show the exact argument format needed
+            print(f"🔍 Key pressed: {key_str} (use: --key \"{key_str}\")",
+                  end='\r')
+
+            # Check if the pressed key matches our hotkey
+            if key_str == self.hotkey:
+                self.start_recording()
+        except Exception as e:
+            print(f"Error in on_press: {e}")
+
+    def on_release(self, key):
+        """Handle key release events."""
+        try:
+            key_str = str(key)
+
+            # Check if the released key matches our hotkey
+            if key_str == self.hotkey:
+                self.stop_recording()
+
+            # ESC to exit
+            if key == keyboard.Key.esc:
+                print("\n👋 Exiting...")
+                return False
+        except Exception as e:
+            print(f"Error in on_release: {e}")
+
+    def run(self):
+        """Start listening for hotkey presses."""
+        print(f"🎧 Listening for hotkey: {self.hotkey}")
+        print(f"📁 Model: {self.model_path}")
+        print(f"Press {self.hotkey} and hold to record, release to transcribe")
+        print("Press ESC to exit\n")
+
+        # Start listening
+        with keyboard.Listener(on_press=self.on_press,
+                               on_release=self.on_release) as listener:
+            listener.join()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Push-to-talk whisper transcription with global hotkey')
+    parser.add_argument(
+        '--key',
+        default='<f8>',
+        help=
+        'Hotkey to use (default: <f8>). Format: <f1> through <f12>, or Key.f1 style'
+    )
+    parser.add_argument(
+        '--model',
+        default='models/ggml-large-v3-turbo.bin',
+        help='Path to whisper model (default: models/ggml-large-v3-turbo.bin)')
+
+    args = parser.parse_args()
+
+    # Check if model exists
+    if not os.path.exists(args.model):
+        print(f"❌ Error: Model file not found at {args.model}",
+              file=sys.stderr)
+        sys.exit(1)
+
+    # Check if whisper-cli exists
+    if not os.path.exists('./build/bin/whisper-cli'):
+        print("❌ Error: whisper-cli not found at ./build/bin/whisper-cli",
+              file=sys.stderr)
+        print("Please build whisper.cpp first", file=sys.stderr)
+        sys.exit(1)
+
+    # Check if sox is available
+    try:
+        subprocess.run(['sox', '--version'], capture_output=True, check=True)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        print("❌ Error: sox is not installed", file=sys.stderr)
+        print("Install it with: brew install sox", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        hotkey_listener = WhisperHotkey(args.model, args.key)
+        hotkey_listener.run()
+    except KeyboardInterrupt:
+        print("\n👋 Interrupted by user")
+        sys.exit(0)
+
+
+if __name__ == '__main__':
+    main()
